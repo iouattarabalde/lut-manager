@@ -18,12 +18,15 @@ import * as preview from './ui/preview-view.js';
 import * as ops from './ui/ops-view.js';
 import * as analysis from './ui/analysis-view.js';
 import * as divider from './ui/divider.js';
+import { canPickFiles, filesFromDrop, handleOf, pickFiles, saveNear } from './ui/handles.js';
 import { write3dl } from './format/lustre3dl.js';
 import { writeCsp } from './format/csp.js';
 import { writeClf } from './format/clf.js';
 
 let lut: Lut | null = null;
 let srcFileName = '';
+/** The LUT's file on disk, when the browser exposes it; Download saves next to it. */
+let srcHandle: FileSystemFileHandle | null = null;
 
 populateCS($<HTMLSelectElement>('selInputCS'), 'Input');
 populateCS($<HTMLSelectElement>('selOutputCS'), 'Output');
@@ -70,6 +73,7 @@ async function loadFiles(files: File[]): Promise<void> {
 
 async function loadFile(file: File): Promise<void> {
   srcFileName = file.name;
+  srcHandle = handleOf(file);
   const text = await file.text();
   const { lut: parsed, issues } = parseCube(text);
   lut = parsed;
@@ -300,6 +304,7 @@ function clearAll(): void {
   ops.setSource(null);
   ops.reset();
   srcFileName = '';
+  srcHandle = null;
   $('filePill').classList.remove('show');
   $('editor').classList.remove('show');
   $('emptyState').style.display = '';
@@ -358,7 +363,7 @@ function wireDropTarget(zone: HTMLElement, indicator: HTMLElement = zone): void 
   zone.addEventListener('drop', (e) => {
     e.preventDefault();
     clear();
-    void loadFiles([...((e as DragEvent).dataTransfer?.files ?? [])]);
+    void filesFromDrop((e as DragEvent).dataTransfer).then(loadFiles);
   });
 }
 
@@ -369,6 +374,13 @@ wireDropTarget($('lutViz'), $('vizDropOverlay'));
 $('pillReplace').addEventListener('click', () => $('fileInputViz').click());
 
 (['fileInput', 'fileInputViz'] as const).forEach((id) => {
+  // Where the browser can, browse with the picker that also hands back the
+  // file's location, so Download can open in the same folder.
+  $<HTMLInputElement>(id).addEventListener('click', (e) => {
+    if (!canPickFiles()) return;
+    e.preventDefault();
+    void pickFiles().then(loadFiles);
+  });
   $<HTMLInputElement>(id).addEventListener('change', (e) => {
     const input = e.target as HTMLInputElement;
     void loadFiles([...(input.files ?? [])]);
@@ -438,7 +450,7 @@ const WRITERS: Record<ops.ExportFormat, (l: Lut) => string> = {
   clf: writeClf,
 };
 
-$('btnDownload').addEventListener('click', () => {
+$('btnDownload').addEventListener('click', async () => {
   if (!lut) return;
   collectMeta(lut);
 
@@ -450,7 +462,14 @@ $('btnDownload').addEventListener('click', () => {
   const name = `${base}.${format}`;
 
   try {
-    download(name, WRITERS[format](out));
+    const text = WRITERS[format](out);
+    const saved = await saveNear(srcHandle, name, text);
+    if (saved === null) return; // Cancelled in the dialog.
+    if (saved) {
+      toast(`Saved ${saved}`);
+      return;
+    }
+    download(name, text);
     toast(`Downloaded ${name}`);
   } catch (err) {
     toast(err instanceof Error ? err.message : 'Export failed');
